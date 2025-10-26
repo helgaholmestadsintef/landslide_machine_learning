@@ -1,14 +1,480 @@
-import tensorflow as tf
-import math
-import os
 import ee
-import rasterio
 import requests
+import os
 import numpy as np
+import folium
+import tensorflow as tf
+import rasterio
+from shapely.geometry import shape, Polygon
 import json
-import geopandas as gpd
-from shapely.geometry import Polygon,MultiPolygon
-from matplotlib.patches import Polygon as PolygonPatch
+import math
+import matplotlib.pyplot as plt
+
+def s2_clear_sky(image):
+    scl = image.select('SCL')
+    # Keep only vegetation, bare soil, water etc.
+    #mask = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11))   # snow/ice
+    mask=scl.eq(4).Or(scl.eq(5)).Or(scl.eq(6))#.Or(scl.eq(7)).Or(scl.eq(8))  # vegetation, bare soil, water, unclassified
+
+    return image.updateMask(mask).divide(10000)  # scale reflectance
+
+
+def save_image(image,region,filename="test.tiff",r=10,folder="tmp_data",long_lat=None):
+    if os.path.exists(folder+"/"+filename):
+        return 
+    image = image.unmask(-9999)
+# Define the export parameters
+    download_url = image.getDownloadURL({
+        'scale':r,          # Pixel resolution in meters
+        'region': region,   # Region of interest (ee.Geometry or GeoJSON)
+        'format': 'GeoTIFF',
+        'formatOptions':{'nodata': -9999}    # File format     
+    })
+  
+    print("Download URL:", download_url)
+
+# Programmatically download the file
+    response = requests.get(download_url)
+
+# Save the downloaded file locally
+    with open(folder+"/"+filename, "wb") as file:
+        file.write(response.content)
+        print("response ",response.text[:1500])
+
+
+def add_s2_ndvi(img):
+    ndvi = img.normalizedDifference(['B8','B4']).rename('NDVI')
+    # keep original properties like system:time_start
+    return img.addBands(ndvi).copyProperties(img,['system:time_start'])
+
+
+
+def create_bounding_box(lon,lat,w_m,h_m):
+    """
+    Create a bounding box around a point with given width and height in meters.
+    
+    Parameters:
+    lon (float): Longitude of the center point.
+    lat (float): Latitude of the center point.
+    w_m (float): Width of the bounding box in meters.
+    h_m (float): Height of the bounding box in meters.
+    
+    Returns:
+    list: A list of coordinates representing the bounding box in [lon, lat] format.
+    """
+    # Approximate conversion from meters to degrees
+    meters_per_degree_lat = 111320  # Approximate value for latitude
+    meters_per_degree_lon = 111320 * np.cos(np.radians(lat))  # Adjust for longitude based on latitude
+    
+    delta_lat = (h_m / 2) / meters_per_degree_lat
+    delta_lon = (w_m / 2) / meters_per_degree_lon
+    
+    x_min = lon - delta_lon
+    x_max = lon + delta_lon
+    y_min = lat - delta_lat
+    y_max = lat + delta_lat
+    # Return the bounding box as a list of coordinates
+    return x_min,x_max,y_min,y_max
+
+
+
+def create_percistent_change_data(lon, lat,w_m=1000, h_m=1000,datasett="Hans",name="hans_1",download_folder="tmp_data"):
+    
+
+    def mark_down(img,pre_baseline):
+        delta_thresh = 0.18    # NDVI drop threshold (positive number)
+        ndvi = img.select('NDVI')
+        # compute difference to baseline (per-pixel)
+        diff = ndvi.subtract(pre_baseline.select('pre_NDVI'))
+        is_down = diff.lt(-delta_thresh).rename('is_down')
+        # keep time metadata if you want to compute timespan
+        return is_down.set('system:time_start', img.get('system:time_start'))
+    
+
+
+    x_min,x_max,y_min,y_max=create_bounding_box(lon,lat,w_m,h_m)
+    region = ee.Geometry.Rectangle([x_min, y_min, x_max, y_max])
+
+
+
+# Define date ranges for producing the composite images
+    if datasett=="Hans":
+        pre_start = ee.Date('2023-07-06')
+        pre_end = ee.Date('2023-08-06')
+        post_start = ee.Date('2023-08-10')
+        post_end = ee.Date('2023-09-10')
+    elif datasett=="Jolster":
+        pre_start = ee.Date('2019-06-01')
+        pre_end = ee.Date('2019-07-29')
+        post_start = ee.Date('2019-08-01')
+        post_end = ee.Date('2019-09-01')
+
+    S2 = ee.ImageCollection('COPERNICUS/S2_SR')
+
+    pre_filtered = S2.filterDate(pre_start, pre_end) \
+                 .filterBounds(region) \
+                 .map(s2_clear_sky) \
+                 .map(add_s2_ndvi).select(['NDVI']) \
+                 .map(lambda img: img.clip(region).copyProperties(img, img.propertyNames()))
+
+    pre_image=pre_filtered.median()
+
+
+# Make S2 Post Image.
+    post_filtered = S2.filterDate(post_start, post_end) \
+                  .filterBounds(region) \
+                  .map(s2_clear_sky) \
+                  .map(add_s2_ndvi).select(['NDVI']) \
+                  .map(lambda img: img.clip(region).copyProperties(img, img.propertyNames()))
+    
+
+    post_image=post_filtered.qualityMosaic('NDVI')
+  
+
+    def mark_down(img):
+        delta_thresh = 0.18    # NDVI drop threshold (positive number)
+        pre_baseline = pre_image.rename('pre_NDVI').clip(region)
+        ndvi = img.select('NDVI')
+        # compute difference to baseline (per-pixel)
+        diff = ndvi.subtract(pre_baseline.select('pre_NDVI'))
+        is_down = diff.lt(-delta_thresh).rename('is_down')
+        # keep time metadata if you want to compute timespan
+        return is_down.set('system:time_start', img.get('system:time_start'))
+    
+
+    post_down_col = post_filtered.map(mark_down)
+    # Convert boolean images to integers (0/1) then sum across collection
+    post_down_int = post_down_col.map(lambda img: img.unmask(0).toInt())
+
+    sum_down = post_down_int.sum().rename('sum_down').clip(region)
+
+     # A simple approach: for post_col, create an image of 1 where NDVI is unmasked, 0 otherwise; then sum
+    valid_mask = post_filtered.map(lambda img: img.select('NDVI').mask().rename('valid')).map(lambda im: im.unmask(0).toInt())
+    valid_count = ee.ImageCollection(valid_mask).sum().rename('valid_count').clip(region)
+
+    frac_down = sum_down.divide(valid_count) \
+                    .where(valid_count.lte(1), 0) \
+                    .rename('frac_down')
+
+
+    #Scaling down to int to be able to download. Should look into if we loose precision here, probably not a big deal for NDVI
+    scale_factor =10000
+    frac_down=frac_down.multiply(scale_factor).toInt16()
+
+    save_image(frac_down,region, f"frac_down_{name}.tif",r=10,folder=download_folder)
+
+
+
+
+
+def create_training_data(lon, lat,w_m=1000, h_m=1000,datasett="Hans",name="hans_1",download_folder="tmp_data",longer_dates=False):
+    
+
+    x_min,x_max,y_min,y_max=create_bounding_box(lon,lat,w_m,h_m)
+    region = ee.Geometry.Rectangle([x_min, y_min, x_max, y_max])
+
+
+
+# Define date ranges for producing the composite images
+    if longer_dates:
+        print("vi her her....")
+        if datasett=="Hans":
+            pre_start = ee.Date('2023-06-06')
+            pre_end = ee.Date('2023-08-06')
+            post_start = ee.Date('2023-08-10')
+            post_end = ee.Date('2023-10-10')
+        elif datasett=="Jolster":
+            pre_start = ee.Date('2019-06-29')
+            pre_end = ee.Date('2019-07-29')
+            post_start = ee.Date('2019-08-01')
+            post_end = ee.Date('2019-09-01')
+    else:
+
+        if datasett=="Hans":
+            pre_start = ee.Date('2023-07-06')
+            pre_end = ee.Date('2023-08-06')
+            post_start = ee.Date('2023-08-10')
+            post_end = ee.Date('2023-09-10')
+        elif datasett=="Jolster":
+            pre_start = ee.Date('2019-06-29')
+            pre_end = ee.Date('2019-07-29')
+            post_start = ee.Date('2019-08-01')
+            post_end = ee.Date('2019-09-01')
+    def mask_s2_clouds(image):
+        cloud_prob = ee.Image(image.get('cloud_mask')).select('probability')
+        scl = image.select('SCL')
+        
+        # Mask: remove clouds, shadows, snow
+        cloud_mask = cloud_prob.lt(40).focal_min(3)
+        scl_mask = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11)).And(scl.neq(6)).focal_min(3)
+        mask = cloud_mask.And(scl_mask)
+        
+        # Apply mask and scale reflectance
+        image = image.updateMask(mask).divide(10000)
+        
+        # Compute NDVI directly here
+        ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI')
+        
+        # Keep only NDVI band to save memory
+        return ndvi.copyProperties(image, ['system:time_start'])
+
+
+    def join_s2_and_clouds(sr_col, cloud_col):
+        return ee.ImageCollection(ee.Join.saveFirst('cloud_mask').apply(
+            primary=sr_col,
+            secondary=cloud_col,
+            condition=ee.Filter.equals(
+                leftField='system:index',
+                rightField='system:index'
+            )
+        ))
+
+ #Sentinel-2 SR Harmonized (surface reflectance)
+    s2_sr_pre = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
+        .filterBounds(region) \
+        .filterDate(pre_start, pre_end)
+
+# Sentinel-2 Cloud Probability
+    s2_clouds_pre = ee.ImageCollection('COPERNICUS/S2_CLOUD_PROBABILITY') \
+        .filterBounds(region) \
+        .filterDate(pre_start, pre_end)
+    
+    s2_joined_pre = join_s2_and_clouds(s2_sr_pre, s2_clouds_pre)
+
+    s2_clean_pre = s2_joined_pre.map(mask_s2_clouds)
+    pre_image = s2_clean_pre.median().clip(region).select(['NDVI'])
+
+
+
+
+    s2_sr_post = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
+        .filterBounds(region) \
+        .filterDate(post_start, post_end)
+
+# Sentinel-2 Cloud Probability
+    s2_clouds_post = ee.ImageCollection('COPERNICUS/S2_CLOUD_PROBABILITY') \
+        .filterBounds(region) \
+        .filterDate(post_start, post_end)
+    
+    s2_joined_post = join_s2_and_clouds(s2_sr_post, s2_clouds_post)
+
+    s2_clean_post = s2_joined_post.map(mask_s2_clouds)
+    post_image = s2_clean_post.median().clip(region).select(['NDVI'])
+
+    save_image(pre_image,region, f"pre_ndvi_{name}.tif",r=10,folder=download_folder)
+    save_image(post_image,region, f"post_ndvi_{name}.tif",r=10,folder=download_folder)
+
+
+
+
+
+def show_area(lat,lon,w_m,h_m,landslides_data=None, mymap=None, name="Area",color="blue"):
+
+
+    x_min,x_max,y_min,y_max=create_bounding_box(lon,lat,w_m,h_m)
+    # Rectangle bounds
+    bounds = [
+        [y_min,x_min],  # bottom-left
+        [y_max, x_max],  # top-right
+    ]
+
+    # Create map
+    if mymap is None:
+        mymap = folium.Map(location=[lat, lon], zoom_start=10)#, tiles="CartoDB positron")
+    # Add rectangle
+    folium.Rectangle(
+        bounds=bounds,
+        color=color,
+        weight=2,
+        fill=True,
+        fill_opacity=0.0,
+    ) .add_to(mymap)
+
+    # Add center marker
+    folium.Marker([lat, lon], popup=name).add_to(mymap)
+
+    if landslides_data is not None:
+        folium.GeoJson(
+            landslides_data,
+            name="landslides").add_to(mymap)
+    return mymap
+
+
+
+
+    
+def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,area="Hans",return_raw=False):
+    
+    import scipy.ndimage as nd
+
+
+    def fill_nans_smooth_edges(arr, sigma=5, fill_value=None):
+        arr = arr.copy()
+        nan_mask = np.isnan(arr)
+        
+        # Step 1: Choose fill value for NaN interiors
+        if fill_value is None:
+            # Use the median of valid pixels as a neutral constant
+            fill_value = np.nanmedian(arr)
+        arr_filled = np.where(nan_mask, fill_value, arr)
+        
+        # Step 2: Smooth only near edges using a Gaussian blend
+        # Create a soft transition mask (distance-based weight)
+        dist = nd.distance_transform_edt(nan_mask)
+        weight = np.exp(-dist**2 / (2 * sigma**2))  # Gaussian decay from edge
+        print("her")
+        # Step 3: Blur the original array to create a soft-edge version
+        blurred = nd.gaussian_filter(arr_filled, sigma=sigma)
+        print("her igjen")
+        # Step 4: Blend between original and blurred
+        result = np.where(nan_mask, (1 - weight) * arr_filled + weight * blurred, arr)
+        
+        return result
+    diff_ndvi_data = []
+    pre_ndvi_data = []
+    post_ndvi_data = []
+    coordinates = []
+    frac_down=[]
+    y_data = []
+    # Open the GeoTIFF file
+    scale_factor = 10000.0
+    print("her 1")
+
+    # Open the GeoTIFF file
+    with rasterio.open(f'{data_folder}/pre_ndvi_{name}.tif') as dataset:
+        map_image_pre_ndvi = dataset.read(1)  # Read the single grayscale band
+        map_image_pre_ndvi = np.where(map_image_pre_ndvi == -9999, np.nan, map_image_pre_ndvi)
+        #map_image_pre_ndvi = map_image_pre_ndvi.astype(float) / scale_factor
+        transform = dataset.transform
+
+    # Open the GeoTIFF file
+    with rasterio.open(f'{data_folder}/post_ndvi_{name}.tif') as dataset:
+
+        map_image_post = dataset.read(1)  # Read the single grayscale band
+        map_image_post = np.where(map_image_post == -9999, np.nan, map_image_post)
+        #map_image_post = map_image_post.astype(float) / scale_factor
+
+    # Open the GeoTIFF file
+    with rasterio.open(f'{data_folder}/frac_down_{name}.tif') as dataset:
+        map_image_frac = dataset.read(1)  # Read the single grayscale band
+        map_image_frac = np.where(map_image_frac == -32768, np.nan, map_image_frac)
+        map_image_frac = map_image_frac.astype(float) / scale_factor
+    
+
+    if area=="Hans":
+        with open('data/hans.geojson') as f:
+            geojson_data = json.load(f)
+    elif area=="Jolster":
+        with open('data/Jolster_LS.geojson') as f:
+            geojson_data = json.load(f)
+    print("her 2")
+# Get number of rows and columns
+    rows, cols = map_image_post.shape
+
+    # Get x (longitude) coordinates for the center of each column
+    lon = np.array([transform * (c + 0.5, 0.5) for c in range(cols)])[:, 0]
+
+    # Get y (latitude) coordinates for the center of each row   
+    lat = np.array([transform * (0.5, r + 0.5) for r in range(rows)])[:, 1]
+
+    polygons = [shape(feature['geometry']) for feature in geojson_data['features']]
+
+
+    # Create an empty mask
+    mask_hans = np.zeros((dataset.height, dataset.width), dtype=np.int64)
+    # Rasterize the polygons
+    for polygon in polygons:
+        mask_hans |= rasterio.features.rasterize(
+            [(polygon, 1)],
+            out_shape=(dataset.height, dataset.width),
+            transform=dataset.transform
+        )
+    map_image_diff_ndvi = map_image_post - map_image_pre_ndvi
+
+    map_image_post=np.nan_to_num(map_image_post, nan=0.5)
+    map_image_pre_ndvi=np.nan_to_num(map_image_pre_ndvi, nan=0.0)
+    map_image_diff_ndvi=np.nan_to_num(map_image_diff_ndvi, nan=0.0)
+
+
+    print("her igjen 3")
+
+    if return_raw:
+        return map_image_diff_ndvi,map_image_pre_ndvi,map_image_post,map_image_frac,mask_hans
+    tf.keras.backend.clear_session()
+    pre_ndvi_hans= np.expand_dims(map_image_pre_ndvi, axis=-1)  # Add channel dimension
+    post_ndvi_hans= np.expand_dims(map_image_post, axis=-1)  # Add channel dimension
+    sum_frac_hans= np.expand_dims(map_image_frac, axis=-1)  # Add channel dimension
+    
+    y_hans = np.expand_dims(mask_hans,axis=-1)
+    p_1_hans=math.floor(map_image_post.shape[0]/256)
+    p_2_hans=math.floor(map_image_post.shape[1]/256)
+
+    dict_for_indexes={}
+    idx=-1
+    idx_valid=-1
+    for i in range(p_1_hans):
+        for k in range(p_2_hans): 
+            idx+=1                       
+            tmp_y=y_hans[256*i:256*(i+1),256*k:256*(k+1)]
+            if np.sum(tmp_y)==0:
+                continue
+            idx_valid+=1
+            dict_for_indexes[idx_valid]=idx
+            tmp_frac=sum_frac_hans[256*i:256*(i+1),256*k:256*(k+1)]
+            
+            tmp_pre=pre_ndvi_hans[256*i:256*(i+1),256*k:256*(k+1)]
+            tmp_post=post_ndvi_hans[256*i:256*(i+1),256*k:256*(k+1)]
+        
+            tmp_diff=tmp_post-tmp_pre
+            
+            diff_ndvi_data.append(tmp_diff)
+            pre_ndvi_data.append(tmp_pre)
+            post_ndvi_data.append(tmp_post)
+            frac_down.append(tmp_frac)
+            y_data.append(tmp_y)
+            coordinates.append((lat[256*i+128],lon[256*k+128]))
+            if include_agumentation:
+                for angle in [45,90,135]:
+                    tmp_rot_diff, tmp_y_rot = rotate_image_and_mask(tmp_diff, tmp_y, angle)
+                    tmp_rot_pre, _ = rotate_image_and_mask(tmp_pre, tmp_y, angle)
+                    tmp_rot_post, _ = rotate_image_and_mask(tmp_post, tmp_y, angle)
+                    tmp_frac, _ = rotate_image_and_mask(tmp_frac, tmp_y, angle)
+                    diff_ndvi_data.append(tmp_rot_diff)
+                    pre_ndvi_data.append(tmp_rot_pre)
+                    post_ndvi_data.append(tmp_rot_post)
+                    frac_down.append(tmp_frac)
+                    y_data.append(tmp_y_rot)
+
+         
+    combined_all = [np.concatenate([d, p,q,r], axis=-1)
+            for d, p,q,r in zip(diff_ndvi_data,pre_ndvi_data,post_ndvi_data,frac_down)]#,diff_bsi_data)]    
+    X_train_all = np.stack(combined_all, axis=0)  # shape: (744, 256, 256, 3)
+    y_train = np.stack(y_data).astype(np.uint8)   # shape (3136, 256, 256, 1)
+    np.save(f"{folder_name}/X_train_all{name}.npy", X_train_all)
+    
+    X_train_ndvi=np.array(diff_ndvi_data)
+    np.save(f"{folder_name}/X_train_ndvi{name}.npy", X_train_ndvi)
+    
+    combined_ndvi_frac = [np.concatenate([d,p], axis=-1)
+            for d,p in zip(diff_ndvi_data,frac_down)]   
+    X_train_ndvi_frac = np.stack(combined_ndvi_frac, axis=0)  # shape: (744, 256, 256, 3)
+    np.save(f"{folder_name}/X_train_ndvi_frac{name}.npy", X_train_ndvi_frac)
+
+    np.save(f"{folder_name}/y_train{name}.npy", y_train)
+
+    coordinates = np.array(coordinates)
+    np.save(f"{folder_name}/coordinates_{name}.npy",coordinates)
+    np.save(f"{folder_name}/frac_down_{name}.npy",frac_down)
+    print("write to file done")
+    return dict_for_indexes,p_1_hans,p_2_hans
+
+
+def rotate_image_and_mask(image, mask, angle_deg):
+    angle_rad = tf.cast(angle_deg * math.pi / 180.0, tf.float32)  # ensure float32
+    """Rotate image with bilinear interpolation, mask with nearest neighbor."""
+    image_rot = rotate_tensor(image, angle_rad, interpolation='BILINEAR')
+    mask_rot  = rotate_tensor(mask,  angle_rad, interpolation='NEAREST')
+    return image_rot, mask_rot
 
 def rotate_tensor(image, angle_rad, interpolation='BILINEAR', fill_value=0.0):
     """
@@ -48,30 +514,6 @@ def rotate_tensor(image, angle_rad, interpolation='BILINEAR', fill_value=0.0):
     return tf.squeeze(rotated, axis=0)
 
 
-def rotate_image_and_mask(image, mask, angle_deg):
-    angle_rad = tf.cast(angle_deg * math.pi / 180.0, tf.float32)  # ensure float32
-    """Rotate image with bilinear interpolation, mask with nearest neighbor."""
-    image_rot = rotate_tensor(image, angle_rad, interpolation='BILINEAR')
-    mask_rot  = rotate_tensor(mask,  angle_rad, interpolation='NEAREST')
-    return image_rot, mask_rot
-
-
-
-
-def save_epoch(epoch,epoch_file):
-    with open(epoch_file, "w") as f:
-        f.write(str(epoch))
-
-def load_epoch(epoch_file):
-    if os.path.exists(epoch_file):
-        with open(epoch_file, "r") as f:
-            return int(f.read())
-    return 0  # start fresh
-
-
-
-
-
 
 def build_unet(input_shape):
     inputs = tf.keras.layers.Input(input_shape)
@@ -107,318 +549,334 @@ def build_unet(input_shape):
 
 
 
-# Get Sentinel-1 data
-def get_s1_data(start_date, end_date, region, pass_direction):
-    return ee.ImageCollection('COPERNICUS/S1_GRD') \
-        .filterBounds(region) \
-        .filterMetadata('transmitterReceiverPolarisation', 'equals', ["VV", "VH"]) \
-        .filterMetadata('orbitProperties_pass', 'equals', pass_direction) \
-        .filterMetadata('instrumentMode', 'equals', 'IW') \
-        .filterDate(start_date, end_date)
+def save_epoch(epoch,epoch_file):
+    with open(epoch_file, "w") as f:
+        f.write(str(epoch))
+
+def load_epoch(epoch_file):
+    if os.path.exists(epoch_file):
+        with open(epoch_file, "r") as f:
+            return int(f.read())
+    return 0  # start fresh
+
+
+def rgb_image(lon, lat,w_m=1000, h_m=1000,datasett="Hans",pre=False,name="hans_1",folder="tmp_data"):
+    x_min,x_max,y_min,y_max=create_bounding_box(lon,lat,w_m,h_m)
+    region = ee.Geometry.Rectangle([x_min, y_min, x_max, y_max])
+
+
+    if datasett=="Hans":
+        pre_start = ee.Date('2023-07-06')
+        pre_end = ee.Date('2023-08-06')
+        post_start = ee.Date('2023-08-10')
+        post_end = ee.Date('2023-09-10')
+    elif datasett=="Jolster":
+        pre_start = ee.Date('2019-07-01')
+        pre_end = ee.Date('2019-07-29')
+        post_start = ee.Date('2019-08-01')
+        post_end = ee.Date('2019-09-01')
+
+
+    def mask_s2_clouds(image):
+        scl = image.select('SCL')
+        cloud_mask = (
+            scl.eq(3)  # cloud shadow
+            .Or(scl.eq(9))  # clouds
+            .Or(scl.eq(10)) # cirrus
+            .Or(scl.eq(11)) # snow
+        )
+        return image.updateMask(cloud_mask.Not())
+
+
+   
+# Load Sentinel-2 SR collection
+    if pre:
+        collection = (
+            ee.ImageCollection('COPERNICUS/S2_SR')
+            .filterBounds(region)
+            .filterDate(pre_start, pre_end)
+            .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 50))
+        )
+    else:
+        collection = (
+            ee.ImageCollection('COPERNICUS/S2_SR')
+            .filterBounds(region)
+            .filterDate(post_start, post_end)
+            .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 70))
+        )
+   
+
+    cloud_free = collection.map(mask_s2_clouds)
+    if pre: 
+        cloud_free_sorted = cloud_free.sort('system:time_start', False)
+    else: 
+        cloud_free_sorted = cloud_free.sort('system:time_start', True)
+    cloud_free_sorted = cloud_free_sorted.select(['B2', 'B3', 'B4', 'B8'])
+# Create median composite
+    composite = cloud_free_sorted.mosaic().clip(region)
+
+
+# Select RGB bands
+    rgb = composite.select(['B2'])   
+    save_image(rgb,region, f"B2_{name}.tif",r=10, folder=folder)
+
+    rgb = composite.select(['B3'])
+    save_image(rgb,region, f"B3_{name}.tif",r=10, folder=folder)
+
+    rgb = composite.select(['B4'])
+    save_image(rgb,region, f"B4_{name}.tif",r=10, folder=folder)
+
+    rgb = composite.select(['B4', 'B3', 'B2'])
+
+    return rgb,region
 
 
 
 
 
-def slope_correction(collection, region,options=None):
-    # Set DEM
-    dtm_col = ee.ImageCollection("users/vegar/dtm1/dtmcoll")
-    DTM = ee.Image(dtm_col.mean())
-    renderScale = 2
-    DEM = DTM.reproject(crs='EPSG:4326', scale=2).clip(region).rename('elevation')
+def make_rgb(R2,R3,R4,folder=None):
 
-    if options is None:
-        options = {}
-    model = options.get('model', 'volume')
-    print(model)
-    elevation = options.get('elevation', DEM)
-    buffer = options.get('buffer', 0)
-
-    ninetyRad = ee.Image.constant(90).multiply(3.141592653589793 / 180)
-
-    def _volume_model(theta_iRad, alpha_rRad):
-        nominator = (ninetyRad.subtract(theta_iRad).add(alpha_rRad)).tan()
-        denominator = (ninetyRad.subtract(theta_iRad)).tan()
-        return nominator.divide(denominator)
-
-    def _surface_model(theta_iRad, alpha_rRad, alpha_azRad):
-        nominator = (ninetyRad.subtract(theta_iRad)).cos()
-        denominator = alpha_azRad.cos().multiply((ninetyRad.subtract(theta_iRad).add(alpha_rRad)).cos())
-        return nominator.divide(denominator)
-
-    def _erode(img, distance):
-        d = (img.Not().unmask(1)
-             .fastDistanceTransform(30).sqrt()
-             .multiply(ee.Image.pixelArea().sqrt()))
-        return img.updateMask(d.gt(distance))
-
-    def _masking(alpha_rRad, theta_iRad, proj, buffer):
-        layover = alpha_rRad.lt(theta_iRad).rename('layover')
-        shadow = alpha_rRad.gt(ee.Image.constant(-1).multiply(ninetyRad.subtract(theta_iRad))).rename('shadow')
-        mask = layover.And(shadow)
-        if buffer > 0:
-            mask = _erode(mask, buffer)
-        return mask.rename('no_data_mask')
-
-    def _correct(image):
-        geom = image.geometry()
-        proj = image.select(1).projection()
-        heading = ee.Terrain.aspect(image.select('angle')).reduceRegion(ee.Reducer.mean(), geom, 1000).get('aspect')
-        sigma0Pow = ee.Image.constant(10).pow(image.divide(10.0))
-        theta_iRad = image.select('angle').multiply(3.141592653589793 / 180).clip(geom)
-        phi_iRad = ee.Image.constant(heading).multiply(3.141592653589793 / 180)
-        alpha_sRad = ee.Terrain.slope(elevation).select('slope').multiply(3.141592653589793 / 180).setDefaultProjection(proj).clip(geom)
-        phi_sRad = ee.Terrain.aspect(elevation).select('aspect').multiply(3.141592653589793 / 180).setDefaultProjection(proj).clip(geom)
-        phi_rRad = phi_iRad.subtract(phi_sRad)
-        alpha_rRad = (alpha_sRad.tan().multiply(phi_rRad.cos())).atan()
-        alpha_azRad = (alpha_sRad.tan().multiply(phi_rRad.sin())).atan()
-        gamma0 = sigma0Pow.divide(theta_iRad.cos())
-
-        if model == 'volume':
-            corrModel = _volume_model(theta_iRad, alpha_rRad)
-        elif model == 'surface':
-            corrModel = _surface_model(theta_iRad, alpha_rRad, alpha_azRad)
-        elif model == 'direct':
-            corrModel = _direct_model(theta_iRad, alpha_rRad, alpha_azRad)
-
-        gamma0_flat = gamma0.divide(corrModel)
-        gamma0_flatDB = ee.Image.constant(10).multiply(gamma0_flat.log10()).select(['VV', 'VH'])
-        mask = _masking(alpha_rRad, theta_iRad, proj, buffer)
-        return gamma0_flatDB.addBands(mask).copyProperties(image)
-
-    return collection.map(_correct)
-
-
-
-def slope(my_collection,region):
-    tmp = slope_correction(my_collection,region)
-    # Apply no data mask    
-    # 
-    tmp1 = tmp.map(lambda im: im.updateMask(im.select('no_data_mask')))
-
-    # Reduce using median
-    tmp2 = tmp1.reduce(ee.Reducer.median())
-
-    # Rename bands
-    tmp3 = tmp2.rename(tmp1.first().bandNames())
-
-    # Clip to region
-    tmp4= tmp3.clip(region)
-    return tmp4
+    # Normalize the bands
+    if folder==None:
+        image_B2,transform=read_file(R2)
+        image_B3=read_file(R3)[0]
+        image_B4=read_file(R4)[0]
+    else:
+        image_B2,transform=read_file(R2,folder=folder)
+        image_B3=read_file(R3,folder=folder)[0]
+        image_B4=read_file(R4,folder=folder)[0]
+ 
+    print(image_B2.shape,image_B3.shape,image_B4.shape)
+    image = np.dstack((image_B4, image_B3, image_B2))
+    return image,transform
 
 
 
 
-def save_image(image,region,filename="test.tiff",r=10, long_lat=None):
-    if os.path.exists("tmp_data/"+filename):
-        return 
-
-# Define the export parameters
-    if long_lat== None:
-        download_url = image.getDownloadURL({
-            'scale':r,          # Pixel resolution in meters
-            'region': region,   # Region of interest (ee.Geometry or GeoJSON)
-            'format': 'GeoTIFF'   # File format     
-        })
-    else:  
-        crs_code = utm_epsg(long_lat[0],long_lat[1])  # EPSG:32632
-        download_url = image.getDownloadURL({
-            'scale':r,          # Pixel resolution in meters
-            'region': region,
-            'crs': crs_code,    # Region of interest (ee.Geometry or GeoJSON)
-            'format': 'GeoTIFF'   # File format     
-        })
-    print("Download URL:", download_url)
-
-# Programmatically download the file
-    response = requests.get(download_url)
-
-# Save the downloaded file locally
-    with open("tmp_data/"+filename, "wb") as file:
-        file.write(response.content)
-
-
-def export_image_to_drive(image, region, filename="test", scale=10, folder="EarthEngineExports"):
-    """
-    Export an image to Google Drive from Google Earth Engine.
-
-    Parameters:
-        image (ee.Image): The image to export.
-        region (ee.Geometry): The export region.
-        filename (str): The file name prefix (without extension).
-        scale (int): Pixel resolution in meters.
-        folder (str): The Google Drive folder name.
-    """
-
-    task = ee.batch.Export.image.toDrive(
-        image=image,
-        description=filename,
-        folder=folder,
-        fileNamePrefix=filename,
-        region=region,
-        scale=scale,
-        maxPixels=1e13,   # allow very large exports
-        fileFormat='GeoTIFF'
-    )
-    
-    task.start()
-    print(f"Export started: {filename}")
-    print("Check progress in the Earth Engine Code Editor 'Tasks' tab or in the Python script if polling is added.")
-
-
-
-def read_file(filename,band=1):
+def read_file(filename,band=1,folder="tmp_data"):
 # Open the GeoTIFF file
-    with rasterio.open("tmp_data/"+filename) as src:
+    with rasterio.open(folder+"/"+filename) as src:
     # Read the raster data into a NumPy array
         numpy_array = src.read(band)  # '1' indicates reading the first band
     return numpy_array,src.transform
 
 
 
-def add_s2_ndvi(img):
-    ndvi = img.normalizedDifference(['B8','B4']).rename('NDVI')
-    # keep original properties like system:time_start
-    return img.addBands(ndvi).copyProperties(img,['system:time_start'])
 
+def show_results(index,model,X_train,y_train,rgb_index,rgb_image_pre,rgb_image_post,p1,p2,threshold=0.0001,mask=None):
+    image=rgb_index[index]
+    i=int(image/p2)
+    k=image-i*p2
+    mask=mask[256*i:256*(i+1),256*k:256*(k+1)]
+    index_e=index*4
+    d=X_train[index_e]
+    d=tf.expand_dims(d, axis=0)
 
+    p=model.predict(d)
+    p = p[0, :, :, 0]
+    p = (p > threshold).astype(np.float32)
+    fig, axes = plt.subplots(2, 3, figsize=(17, 10))
 
-def s2_clear_sky_old(image):
-    # Locate SCL product
-    scl = image.select('SCL')
+    coordinates_predicted = np.argwhere(p > threshold) 
+
+    im=axes[0][0].imshow(X_train[index_e, :, :, 0], cmap="grey",vmin=-1,vmax=1)#,norm=norm)
+    axes[0][0].set_title("Diff ndvi")
+    colors = [
+    "#1f77b4",  # blue
+    "#ff7f0e",  # orange
+    "#2ca02c",  # green
+    "#d62728",  # red
+    "#9467bd",  # purple
+    "#8c564b",  # brown
+    "#e377c2",  # pink
+    "#7f7f7f",  # gray
+    "#bcbd22",  # lime
+    "#17becf",  # cyan
+    "#393b79",  # navy blue
+    "#637939",  # olive green
+    "#8c6d31",  # dark gold
+    "#843c39",  # maroon
+    "#7b4173",  # plum
+    "#3182bd",  # steel blue
+    "#31a354",  # medium green
+    "#e6550d",  # dark orange
+    "#756bb1",  # lavender purple
+    "#636363",  # dark gray
+]
     
-    # Apply mask to the image
-    # Select values: dark area (2), vegetation (4), not vegetated (5), unclassified (7)
-    # Removes: Nodata (0), saturated or defected (1), cloud shadows (3), water (6), cloud med. prob (8), cloud high prob. (9), thin cirrus (10), snow (11)
-    wanted_pixels = scl.eq(2).Or(scl.eq(4)).Or(scl.eq(5)).Or(scl.eq(7))
-    return image.updateMask(wanted_pixels)
+    print("how many nan values predicted:",np.sum(np.isnan(X_train[index_e, :, :, 0])))
+    im=axes[0][1].imshow(X_train[index_e, :, :, 0], cmap="grey",vmin=-1,vmax=1,alpha=0.3)#,norm=norm)
+    im=axes[0][2].imshow(X_train[index_e, :, :, 0], cmap="grey",vmin=-1,vmax=1,alpha=0.3)#,norm=norm)
 
-def s2_clear_sky(image):
-    scl = image.select('SCL')
-    # Keep only vegetation, bare soil, water etc.
-    mask = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11))   # snow/ice
+    polygon_ids = np.unique(mask)
+    polygon_ids = polygon_ids[polygon_ids != 0]
 
-    return image.updateMask(mask).divide(10000)  # scale reflectance
+    for i, pid in enumerate(polygon_ids):
+        # Find row/col indices for this polygon
+        rows, cols = np.nonzero(mask == pid)
+
+        axes[0,1].scatter(cols, rows, s=3, color=colors[i % len(colors)], label=f'ID {pid}')
+        coords = [[r, c] for r, c in zip(rows, cols)]
+        set_cords = set(map(tuple, coords))
+        set_pred = set(map(tuple, coordinates_predicted))
+        intersection = np.array(list(set_cords.intersection(set_pred)))
+        coverage=len(intersection)/len(set_cords)
+        if len(intersection) >0:# and coverage>0.2:
+            axes[0,2].scatter(intersection[:,1],intersection[:,0],s=3, color=colors[i % len(colors)], label=f'Polygon {pid}')
+        
+    axes[0][1].set_title("True landslide locations")
+    axes[0][2].set_title("Predicted landslide locations")
+
+    fig.colorbar(im)
+
+    coordinates_predicted = np.argwhere(p > threshold)   
 
 
+    a=rgb_index[index]
+    print(a)
+    i=int(a/p2)
+    k=a-i*p2
+    print(i,k)
+    axes[1][0].imshow(rgb_image_pre[256*i:256*(i+1),256*k:256*(k+1),:])
+    axes[1][0].set_title("RGB image before")
 
-#def normalize(array):
-#    min_val, max_val = np.percentile(array, (2, 98))
-#    return np.clip((array - min_val) / (max_val - min_val), 0, 1)
-
-
-def normalize(band, post_2022=True, lower=2, upper=98, gamma=2.2):
-    """
-    Convert S2 L2A DN to reflectance and prepare for visualization.
-    For PB >= 04.00 (2022-01-25+), subtract the 1000 offset first.
-    """
-    band = band.astype(np.float32)
-    #if post_2022:
-    band = band - 1000.0  # radiometric offset (PB 04.00+)
-
-    # scale to reflectance
-    band = band / 10000.0
-    band = np.clip(band, 0, 1)
-
-    # percentile stretch for natural look
-    p_low, p_high = np.percentile(band, (lower, upper))
-    band = np.clip((band - p_low) / (p_high - p_low + 1e-6), 0, 1)
-
-    # gamma correction (per band)
-    band = np.power(band, 1.0/gamma)
-    return band
-
-def make_rgb(R2,R3,R4):
-    # Normalize the bands
-    image_B2,transform=read_file(R2)
-    image_B3=read_file(R3)[0]
-    image_B4=read_file(R4)[0]
-    image_B2=normalize(image_B2)
-    image_B3=normalize(image_B3)
-    image_B4=normalize(image_B4)
-    image = np.dstack((image_B4, image_B3, image_B2))
-    return image,transform
+    axes[1][1].imshow(rgb_image_post[256*i:256*(i+1),256*k:256*(k+1),:])
+    axes[1][1].set_title("RGB image after")
 
 
 
-# Function to read a GeoJSON file
-def read_geojson(file_path):
-    frame=gpd.read_file(file_path)
-    return frame
-# Example usage
+    im_frac=axes[1][2].imshow(X_train[index_e, :, :, 3], cmap="grey")#,norm=norm)
+    axes[1][2].set_title("Persistent change fraction")
+    fig.colorbar(im_frac)
+
+    handles, labels = axes[0, 1].get_legend_handles_labels()
+    fig.legend(handles, labels,
+           loc='upper left',             # legend placement
+           bbox_to_anchor=(0.3, .99),    # position outside the right edge
+           title='Legend',
+           markerscale=5)
+
+    plt.tight_layout()
 
 
 
-def add_landslides(ax,geojson_data,color="red",a=1.0):
-    """
-    Function to add landslide polygons to the plot.
-    """
-    for k,polygons in geojson_data.iterrows():
-            polygon=polygons["geometry"]
-            if isinstance(polygon,Polygon):
-                pixel_coords = [[lon,lat] for lon, lat in polygon.exterior.coords]
-            # Create a PolygonPatch and add it to the plot
-                patch = PolygonPatch(pixel_coords, edgecolor=color, facecolor='none',alpha=a, linewidth=0.5)
-                ax.add_patch(patch)
-            elif isinstance(polygon,MultiPolygon): 
-                for poly in polygon.geoms:
-                    pixel_coords = [[lon,lat] for lon, lat in poly.exterior.coords]
-                    # Create a PolygonPatch and add it to the plot
-                    patch = PolygonPatch(pixel_coords, edgecolor='blue', facecolor='none', linewidth=0.5)
-                    ax.add_patch(patch)
-            else:
-                for geom in polygon.geoms:
-                    if isinstance(geom, Polygon):
-                        pixel_coords = [[lon,lat] for lon, lat in geom.exterior.coords]
-                        print(pixel_coords)
-                        # Create a PolygonPatch and add it to the plot
+def get_hans_polygon_list():
 
-                        patch = PolygonPatch(pixel_coords, edgecolor='green', facecolor='none', linewidth=0.5)
-                        ax.add_patch(patch)
-                    else:
-                        #print("Unknown geometry type:", geom.xy)
-                        pixel_coords= [[lon,lat] for lon, lat in geom.xy]
-                    # print(pixel_coords)
+    # --- Load your raster ---
+    from rasterio import features
+
+    with rasterio.open('investigate/pre_ndvi_hans_multi_1.tif') as dataset:
+        map_image_pre_ndvi = dataset.read(1)  # Read single band
+        map_image_pre_ndvi = np.where(map_image_pre_ndvi == -9999, np.nan, map_image_pre_ndvi)
+        transform = dataset.transform
+        height, width = dataset.height, dataset.width
+
+    # --- Load polygons ---
+    with open('data/hans.geojson') as f:
+        geojson_data = json.load(f)
+
+    polygons = [shape(feature['geometry']) for feature in geojson_data['features']]
+
+    # --- Rasterize polygons with unique IDs ---
+    shapes = [(poly, i+1) for i, poly in enumerate(polygons)]
+    mask = features.rasterize(
+        shapes,
+        out_shape=(height, width),
+        transform=transform,
+        fill=0,          # background value
+        dtype=np.uint16  # can store many IDs safely
+    )
+
+    # --- Create dictionary of polygon IDs to coordinates ---
+    polygon_coords = {}  # key = polygon ID, value = list of (lon, lat)
+
+    # Get row/col indices of non-zero pixels
+    rows, cols = np.nonzero(mask)
+
+    for r, c in zip(rows, cols):
+        poly_id = mask[r, c]
+        if poly_id == 0:
+            continue  # skip background
+        # Convert row/col to x/y (longitude/latitude)
+        x, y = rasterio.transform.xy(transform, r, c, offset='center')
+        print(r,c)
+        if poly_id not in polygon_coords:
+            polygon_coords[poly_id] = []
+        polygon_coords[poly_id].append((r, c))
+    return mask,polygon_coords
 
 
-                        patch = PolygonPatch(pixel_coords, edgecolor='red', facecolor='red', linewidth=5)
+
+def get_jolster_polygon_list():
+
+    # --- Load your raster ---
+    from rasterio import features
+
+    with rasterio.open('investigate/pre_ndvi_jolster_1.tif') as dataset:
+        map_image_pre_ndvi = dataset.read(1)  # Read single band
+        map_image_pre_ndvi = np.where(map_image_pre_ndvi == -9999, np.nan, map_image_pre_ndvi)
+        transform = dataset.transform
+        height, width = dataset.height, dataset.width
+
+    # --- Load polygons ---
+    with open('data/Jolster_LS.geojson') as f:
+        geojson_data = json.load(f)
+
+    polygons = [shape(feature['geometry']) for feature in geojson_data['features']]
+
+    # --- Rasterize polygons with unique IDs ---
+    shapes = [(poly, i+1) for i, poly in enumerate(polygons)]
+    mask = features.rasterize(
+        shapes,
+        out_shape=(height, width),
+        transform=transform,
+        fill=0,          # background value
+        dtype=np.uint16  # can store many IDs safely
+    )
+
+    # --- Create dictionary of polygon IDs to coordinates ---
+    polygon_coords = {}  # key = polygon ID, value = list of (lon, lat)
+
+    # Get row/col indices of non-zero pixels
+    rows, cols = np.nonzero(mask)
+
+    for r, c in zip(rows, cols):
+        poly_id = mask[r, c]
+        if poly_id == 0:
+            continue  # skip background
+        # Convert row/col to x/y (longitude/latitude)
+        x, y = rasterio.transform.xy(transform, r, c, offset='center')
+        if poly_id not in polygon_coords:
+            polygon_coords[poly_id] = []
+        polygon_coords[poly_id].append((r, c))
+    return mask,polygon_coords
 
 
 
 
-def utm_epsg(lon, lat):
-    zone = int((lon + 180) / 6) + 1
-    if lat >= 0:
-        epsg = 32600 + zone  # northern hemisphere
-    else:
-        epsg = 32700 + zone  # southern hemisphere
-    return f"EPSG:{epsg}"
+from scipy import ndimage
+def keep_clusters_in_order(coords, min_size=2):
+    coords = np.asarray(coords, dtype=int)
+    if coords.size == 0:
+        return coords
 
+    rows, cols = coords[:,0], coords[:,1]
+    shape = (rows.max() + 1, cols.max() + 1)
+    mask = np.zeros(shape, dtype=bool)
+    mask[rows, cols] = True
 
+    structure = np.array([[0,1,0],
+                          [1,1,1],
+                          [0,1,0]], dtype=int)
+    labeled, _ = ndimage.label(mask, structure=structure)
+    counts = np.bincount(labeled.ravel())
 
-def create_bounding_box(lon,lat,w_m,h_m):
-    """
-    Create a bounding box around a point with given width and height in meters.
-    
-    Parameters:
-    lon (float): Longitude of the center point.
-    lat (float): Latitude of the center point.
-    w_m (float): Width of the bounding box in meters.
-    h_m (float): Height of the bounding box in meters.
-    
-    Returns:
-    list: A list of coordinates representing the bounding box in [lon, lat] format.
-    """
-    # Approximate conversion from meters to degrees
-    meters_per_degree_lat = 111320  # Approximate value for latitude
-    meters_per_degree_lon = 111320 * np.cos(np.radians(lat))  # Adjust for longitude based on latitude
-    
-    delta_lat = (h_m / 2) / meters_per_degree_lat
-    delta_lon = (w_m / 2) / meters_per_degree_lon
-    
-    x_min = lon - delta_lon
-    x_max = lon + delta_lon
-    y_min = lat - delta_lat
-    y_max = lat + delta_lat
-    # Return the bounding box as a list of coordinates
-    return x_min,x_max,y_min,y_max
+    # Valid labels (excluding background 0)
+    valid_labels = np.nonzero(counts >= min_size)[0]
+    valid_labels = set(valid_labels[valid_labels != 0])
+
+    # For each original coordinate keep it if its label is valid
+    labels_at_coords = labeled[rows, cols]
+    keep_mask = np.array([lab in valid_labels for lab in labels_at_coords], dtype=bool)
+
+    return coords[keep_mask]
