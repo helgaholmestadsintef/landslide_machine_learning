@@ -1,11 +1,16 @@
 import ee
-import requests
-import os
 import numpy as np
+import os
+# import scipy.ndimage as nd
+from rasterio import features
+
+#import requests
+#import os
+#import numpy as np
 import folium
 import tensorflow as tf
 import rasterio
-from shapely.geometry import shape, Polygon
+from shapely.geometry import shape#, Polygon
 import json
 import math
 import matplotlib.pyplot as plt
@@ -177,7 +182,6 @@ def create_training_data(lon, lat,w_m=1000, h_m=1000,datasett="Hans",name="hans_
 
 # Define date ranges for producing the composite images
     if longer_dates:
-        print("vi her her....")
         if datasett=="Hans":
             pre_start = ee.Date('2023-06-06')
             pre_end = ee.Date('2023-08-06')
@@ -305,8 +309,6 @@ def show_area(lat,lon,w_m,h_m,landslides_data=None, mymap=None, name="Area",colo
     
 def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,area="Hans",return_raw=False):
     
-    import scipy.ndimage as nd
-
 
     def fill_nans_smooth_edges(arr, sigma=5, fill_value=None):
         arr = arr.copy()
@@ -322,10 +324,8 @@ def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,are
         # Create a soft transition mask (distance-based weight)
         dist = nd.distance_transform_edt(nan_mask)
         weight = np.exp(-dist**2 / (2 * sigma**2))  # Gaussian decay from edge
-        print("her")
         # Step 3: Blur the original array to create a soft-edge version
         blurred = nd.gaussian_filter(arr_filled, sigma=sigma)
-        print("her igjen")
         # Step 4: Blend between original and blurred
         result = np.where(nan_mask, (1 - weight) * arr_filled + weight * blurred, arr)
         
@@ -338,7 +338,6 @@ def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,are
     y_data = []
     # Open the GeoTIFF file
     scale_factor = 10000.0
-    print("her 1")
 
     # Open the GeoTIFF file
     with rasterio.open(f'{data_folder}/pre_ndvi_{name}.tif') as dataset:
@@ -367,7 +366,6 @@ def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,are
     elif area=="Jolster":
         with open('data/Jolster_LS.geojson') as f:
             geojson_data = json.load(f)
-    print("her 2")
 # Get number of rows and columns
     rows, cols = map_image_post.shape
 
@@ -396,7 +394,6 @@ def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,are
     map_image_diff_ndvi=np.nan_to_num(map_image_diff_ndvi, nan=0.0)
 
 
-    print("her igjen 3")
 
     if return_raw:
         return map_image_diff_ndvi,map_image_pre_ndvi,map_image_post,map_image_frac,mask_hans
@@ -465,7 +462,6 @@ def add_one_dataset(name, data_folder,folder_name,include_agumentation=False,are
     coordinates = np.array(coordinates)
     np.save(f"{folder_name}/coordinates_{name}.npy",coordinates)
     np.save(f"{folder_name}/frac_down_{name}.npy",frac_down)
-    print("write to file done")
     return dict_for_indexes,p_1_hans,p_2_hans
 
 
@@ -646,7 +642,6 @@ def make_rgb(R2,R3,R4,folder=None):
         image_B3=read_file(R3,folder=folder)[0]
         image_B4=read_file(R4,folder=folder)[0]
  
-    print(image_B2.shape,image_B3.shape,image_B4.shape)
     image = np.dstack((image_B4, image_B3, image_B2))
     return image,transform
 
@@ -704,7 +699,6 @@ def show_results(index,model,X_train,y_train,rgb_index,rgb_image_pre,rgb_image_p
     "#636363",  # dark gray
 ]
     
-    print("how many nan values predicted:",np.sum(np.isnan(X_train[index_e, :, :, 0])))
     im=axes[0][1].imshow(X_train[index_e, :, :, 0], cmap="grey",vmin=-1,vmax=1,alpha=0.3)#,norm=norm)
     im=axes[0][2].imshow(X_train[index_e, :, :, 0], cmap="grey",vmin=-1,vmax=1,alpha=0.3)#,norm=norm)
 
@@ -733,10 +727,8 @@ def show_results(index,model,X_train,y_train,rgb_index,rgb_image_pre,rgb_image_p
 
 
     a=rgb_index[index]
-    print(a)
     i=int(a/p2)
     k=a-i*p2
-    print(i,k)
     axes[1][0].imshow(rgb_image_pre[256*i:256*(i+1),256*k:256*(k+1),:])
     axes[1][0].set_title("RGB image before")
 
@@ -763,7 +755,6 @@ def show_results(index,model,X_train,y_train,rgb_index,rgb_image_pre,rgb_image_p
 def get_hans_polygon_list():
 
     # --- Load your raster ---
-    from rasterio import features
 
     with rasterio.open('investigate/pre_ndvi_hans_multi_1.tif') as dataset:
         map_image_pre_ndvi = dataset.read(1)  # Read single band
@@ -799,7 +790,6 @@ def get_hans_polygon_list():
             continue  # skip background
         # Convert row/col to x/y (longitude/latitude)
         x, y = rasterio.transform.xy(transform, r, c, offset='center')
-        print(r,c)
         if poly_id not in polygon_coords:
             polygon_coords[poly_id] = []
         polygon_coords[poly_id].append((r, c))
@@ -810,7 +800,6 @@ def get_hans_polygon_list():
 def get_jolster_polygon_list():
 
     # --- Load your raster ---
-    from rasterio import features
 
     with rasterio.open('investigate/pre_ndvi_jolster_1.tif') as dataset:
         map_image_pre_ndvi = dataset.read(1)  # Read single band
@@ -852,9 +841,6 @@ def get_jolster_polygon_list():
     return mask,polygon_coords
 
 
-
-
-from scipy import ndimage
 def keep_clusters_in_order(coords, min_size=2):
     coords = np.asarray(coords, dtype=int)
     if coords.size == 0:
