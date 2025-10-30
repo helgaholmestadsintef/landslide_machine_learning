@@ -4,7 +4,7 @@ import os
 # import scipy.ndimage as nd
 from rasterio import features
 
-#import requests
+import requests
 #import os
 #import numpy as np
 import folium
@@ -719,7 +719,7 @@ def show_results(index,model,X_train,y_train,rgb_index,rgb_image_pre,rgb_image_p
             axes[0,2].scatter(intersection[:,1],intersection[:,0],s=3, color=colors[i % len(colors)], label=f'Polygon {pid}')
         
     axes[0][1].set_title("True landslide locations")
-    axes[0][2].set_title("Predicted landslide locations")
+    axes[0][2].set_title("Overlap between predicted and true landslide locations")
 
     fig.colorbar(im)
 
@@ -780,6 +780,7 @@ def get_hans_polygon_list():
 
     # --- Create dictionary of polygon IDs to coordinates ---
     polygon_coords = {}  # key = polygon ID, value = list of (lon, lat)
+    polygon_coords_long_lat={}
 
     # Get row/col indices of non-zero pixels
     rows, cols = np.nonzero(mask)
@@ -792,8 +793,10 @@ def get_hans_polygon_list():
         x, y = rasterio.transform.xy(transform, r, c, offset='center')
         if poly_id not in polygon_coords:
             polygon_coords[poly_id] = []
+            polygon_coords_long_lat[poly_id]=[]
         polygon_coords[poly_id].append((r, c))
-    return mask,polygon_coords
+        polygon_coords_long_lat[poly_id].append((x, y))
+    return mask,polygon_coords,polygon_coords_long_lat
 
 
 

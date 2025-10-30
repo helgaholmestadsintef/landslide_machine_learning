@@ -1,0 +1,11 @@
+
+numpy
+ipython
+matplotlib
+earthengine-api
+importlib
+rasterio
+geopandas
+shapely
+tensorflow
+geemap
